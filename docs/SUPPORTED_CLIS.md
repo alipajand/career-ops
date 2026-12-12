@@ -30,6 +30,21 @@ Two more things the next attempt will meet: a denied action still exits 0 (the r
 
 If `agy` later gets a permission check that covers the whole command line, [#7527](https://github.com/career-ops-hq/career-ops/issues/7527) is the place to pick this up again.
 
+## Gemini CLI in the web UI
+
+The web UI runs Gemini CLI 0.35.0 or later as `gemini -p "prompt"` under a policy file it writes for each worker and removes when the run ends. The policy is passed with `--policy` and `--admin-policy`, so it replaces your own `~/.gemini/policies` for that run and outranks `tools.allowed`, trusted MCP servers, workspace policies and `adminPolicyPaths` in settings.json. A worker that does not write gets only Gemini's read tools, plus `google_web_search` when it searches and `web_fetch` when it is handed a url. No shell, no write tools, no MCP tools, no subagents. A writing worker also gets `write_file`, `replace` and `run_shell_command`, the same grant Claude Code gets. Every worker also runs with `--allowed-mcp-server-names` naming no real server and `--extensions none`, so your MCP servers and extensions do not start for it, as `--strict-mcp-config` does for Claude Code. This is a restriction on the tools the model is given, like Claude Code's, not an operating-system sandbox: a worker that can fetch urls can also read the files it is allowed to read.
+
+The web refuses to start a Gemini worker when it can see that Gemini would not apply that policy:
+
+- Gemini CLI is older than 0.35.0, or its version cannot be read.
+- The machine has system policies (`/Library/Application Support/GeminiCli/policies`, `/etc/gemini-cli/policies` or `C:\ProgramData\gemini-cli\policies`). Gemini ranks those above the per-run policy and ignores `--admin-policy` while they exist.
+- The lxc sandbox is chosen, by `GEMINI_SANDBOX=lxc`, or, while `GEMINI_SANDBOX` is unset, by a Gemini settings file that mentions `"lxc"` or a `.env` file Gemini may load that sets it. That sandbox cannot see the policy file. Docker, Podman and gVisor sandboxes get it as a read-only mount, and the macOS Seatbelt sandbox reads it directly.
+- The temp folder's path contains a comma. Gemini splits policy paths on commas and would not find the file. Set `TMPDIR` (`TEMP` on Windows) to a folder without one.
+
+Gemini does not stop when a policy file it finds cannot be read or parsed; it prints `Policy file error` and runs without it. The web watches for that message and kills the worker when it appears: its process group on macOS and Linux, and on Windows the single process Gemini runs in once its self-relaunch is turned off. Gemini prints the message before its first model request, so the kill has a model round trip to win, but it is a race rather than a guarantee. It cannot reach a worker inside a Docker or Podman container, or inside a Gemini sandbox on Windows.
+
+Your own configuration still runs outside the policy: hooks run with your account's access whatever the worker may do. Headless Gemini also stops in a folder it does not trust (exit code 55); trust the career-ops folder in an interactive `gemini` session first. Trusting a folder lets its `.gemini` settings and hooks load.
+
 ## Kimi Code CLI
 
 The web UI runs Kimi Code CLI through its one-shot mode, `kimi -p "prompt"`, and adds `--output-format stream-json` when it parses the run's events. That mode never asks before a tool call: file writes and shell commands are approved automatically, and only the `deny` rules in your own Kimi `config.toml` still apply. career-ops has no verified way to pass a per-worker restriction to Kimi, so the web refuses it for any worker whose capability record has `writes: true`, and for the `pdf` worker, which must never regain Bash (#2172). It runs the other kinds with a notice that Kimi cannot be permission-restricted.

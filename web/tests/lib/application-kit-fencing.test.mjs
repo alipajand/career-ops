@@ -10,7 +10,7 @@
 //
 // The first two tests check that module against the real guard and the real
 // CLI table. The last three run the real POST handler with fake `claude` and
-// `gemini` binaries first on PATH, so CLI lookup, the oversized-prompt spill,
+// `qwen` binaries first on PATH, so CLI lookup, the oversized-prompt spill,
 // fencing and the spawn are all the shipped code. The fake binary records the
 // argv it was started with.
 //
@@ -128,7 +128,7 @@ function useFixture(t) {
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(root, "cv.md"), "# Fictional Candidate\n\nBuilt reliable software.\n");
   fs.writeFileSync(profileFile, "name: Fictional Candidate\n");
-  for (const name of ["claude", "gemini"]) {
+  for (const name of ["claude", "qwen"]) {
     fs.writeFileSync(path.join(bin, name), fakeCliSource(recordFile), { mode: 0o755 });
   }
 
@@ -193,13 +193,13 @@ test("an oversized prompt reaches Claude through a file, and the spilled argv is
 
 test("POST with a non-Claude CLI starts it with its own argv and no Claude-only flag", posixOnly, async (t) => {
   const { readRecord } = useFixture(t);
-  const response = await prepare("gemini", "Platform Engineer at Fixture Co. Build internal tools.");
+  const response = await prepare("qwen", "Platform Engineer at Fixture Co. Build internal tools.");
   const body = await response.json();
   assert.equal(response.status, 200, `the route failed: ${body.error}`);
 
   const { args } = readRecord();
-  const geminiSpec = KNOWN.find((spec) => spec.id === "gemini");
-  assert.deepEqual(args, geminiSpec.args(args[1]), "gemini gets exactly its spec argv");
+  const qwenSpec = KNOWN.find((spec) => spec.id === "qwen");
+  assert.deepEqual(args, qwenSpec.args(args[1]), "qwen gets exactly its spec argv");
   assert.match(args[1], /Build internal tools\./);
-  for (const flag of CLAUDE_ONLY_FLAGS) assert.ok(!args.includes(flag), `gemini received ${flag}`);
+  for (const flag of CLAUDE_ONLY_FLAGS) assert.ok(!args.includes(flag), `qwen received ${flag}`);
 });
