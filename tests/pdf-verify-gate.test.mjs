@@ -12,11 +12,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { writeVerifiedPdf } from '../lib/pdf-verify.mjs';
+import { isPublishedPdf, writeVerifiedPdf } from '../lib/pdf-verify.mjs';
 import { withPipelineLock } from '../pipeline-lock.mjs';
 import { describeSpawn, exitedNonZero } from './helpers/describe-spawn.mjs';
 import { textlessPdf, validPdf } from './helpers/pdf-fixtures.mjs';
@@ -196,6 +196,29 @@ test('a render whose PDF was replaced before it could index leaves the newer row
     assert.doesNotMatch(run.out, /pdf-index\.tsv updated/);
   } finally {
     box.cleanup();
+  }
+});
+
+test('a replacement with the same size and modification time is not taken for the published PDF', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'career-ops-verify-stamp-')));
+  const out = join(dir, 'cv.pdf');
+  // Some volumes keep times to 10 ms or 2 s, so two renders can share one.
+  const sameTime = (file) => utimesSync(file, 1_700_000_000, 1_700_000_000);
+  try {
+    const { stamp } = await writeVerifiedPdf(out, validPdf(), {
+      verifier: async (file) => {
+        sameTime(file);
+        return { status: 'verified', errors: [], missing: [], details: {} };
+      },
+    });
+    assert.equal(isPublishedPdf(out, stamp), true);
+    const newer = join(dir, 'newer.tmp');
+    writeFileSync(newer, validPdf());
+    sameTime(newer);
+    renameSync(newer, out);
+    assert.equal(isPublishedPdf(out, stamp), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
