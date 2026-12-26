@@ -162,7 +162,8 @@ test('a painter that never answers times out as unavailable', { timeout: 2000 },
         opts: {},
         timeoutMs: 50,
       }),
-      (err) => err.code === 'PDF_SERVER_UNAVAILABLE' && /timed out/.test(err.message) && !/dropped/.test(err.message),
+      (err) => err.code === 'PDF_SERVER_UNAVAILABLE' && /timed out/.test(err.message) && !/dropped/.test(err.message)
+        && /may already have written this PDF/.test(err.message),
     );
   } finally {
     await new Promise((resolve) => hanger.close(resolve));
@@ -360,6 +361,21 @@ test('a caller that aborts a shared render gets its own error and no PDF, not a 
   }
 });
 
+test('an abort while the connection is still failing rejects with the abort reason', async () => {
+  const serverMod = await import(new URL('../lib/pdf-server.mjs', import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), 'career-ops-pdf-connect-abort-'));
+  try {
+    const controller = new AbortController();
+    const request = serverMod.requestPdfRender(testSocket(dir), {
+      html: '<p>x</p>', outputPath: join(dir, 'x.pdf'), opts: {}, signal: controller.signal,
+    });
+    controller.abort(new Error('caller gave up'));
+    await assert.rejects(request, (err) => err.message === 'caller gave up' && err.code === undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a queued request whose client stopped waiting is never painted', { timeout: 20_000 }, async () => {
   const serverMod = await import(new URL('../lib/pdf-server.mjs', import.meta.url));
   const dir = mkdtempSync(join(tmpdir(), 'career-ops-pdf-queued-'));
@@ -440,6 +456,39 @@ test('the painter looks for Poppler on the PATH of the client that asked', {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a painter others could connect to never uses a PATH from the request', {
+  skip: process.platform === 'win32' && 'named pipes, no socket directory',
+}, async () => {
+  const serverMod = await import(new URL('../lib/pdf-server.mjs', import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), 'career-ops-pdf-open-dir-'));
+  const socketPath = testSocket(dir);
+  const seen = [];
+  const server = await serverMod.startPdfServer({
+    socketPath,
+    launchBrowser: async () => ({ async close() {} }),
+    render: async (_browser, _html, outputPath, opts) => {
+      seen.push(opts);
+      return { outputPath, pageCount: 1, size: 1 };
+    },
+  });
+  const request = () => serverMod.requestPdfRender(socketPath, {
+    html: '<p>x</p>', outputPath: join(dir, 'x.pdf'), opts: { kind: 'cv', popplerPath: '/example/bin' },
+  });
+  try {
+    for (const mode of [0o755, 0o711, 0o770]) {
+      chmodSync(dir, mode);
+      await request();
+      assert.deepEqual(seen.pop(), { kind: 'cv' }, `directory mode ${mode.toString(8)}`);
+    }
+    chmodSync(dir, 0o700);
+    await request();
+    assert.deepEqual(seen.pop(), { kind: 'cv', popplerPath: '/example/bin' }, 'a private directory');
+  } finally {
     await server.close();
     rmSync(dir, { recursive: true, force: true });
   }

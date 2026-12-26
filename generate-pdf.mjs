@@ -98,7 +98,7 @@ import { localToday } from './lib/local-today.mjs';
 import { stripEmptyRenderedSections } from './cv-sections-core.mjs';
 import { PAGE_CSS_SIZE, PAGE_FORMATS, normalizePageFormat, pageFormatForCountry, resolvePageFormat } from './lib/page-format.mjs';
 import { browserLaunchOptions } from './lib/browser-launch.mjs';
-import { POPPLER_INSTALL_HINT, VERIFY_MODE_ENV, absoluteSearchPath, resolveVerifyMode, writeVerifiedPdf } from './lib/pdf-verify.mjs';
+import { POPPLER_INSTALL_HINT, VERIFY_MODE_ENV, absoluteSearchPath, isPublishedPdf, resolveVerifyMode, writeVerifiedPdf } from './lib/pdf-verify.mjs';
 import { unwrapPandocLine } from './lib/cv-markdown.mjs';
 // The section-title table and its folding live in lib/cv-section-aliases.mjs, so
 // the cv.md checks read the same names this script renders. Re-exported for the
@@ -1806,8 +1806,14 @@ export function applyManifestRow(existingLines, row) {
  * positionally; a reordered header would break them silently. The file is
  * gitignored: it references gitignored output/ artifacts and is meaningless on
  * another machine.
+ *
+ * `stamp` names the file this render published. If another render replaced it
+ * while this one waited for the lock, nothing is written: the row belongs to
+ * that render, which writes its own after publishing.
+ *
+ * @returns {Promise<boolean>} Whether the row was written.
  */
-async function updatePDFManifest(reportNum, pdfPath, htmlPath, format, kind) {
+async function updatePDFManifest(reportNum, pdfPath, htmlPath, format, kind, stamp) {
   const manifestPath = resolvePdfIndexPath(trackerPath);
   const toRel = (p) => relative(workspaceRoot, p).split(sep).join('/');
   const relPDF = toRel(pdfPath);
@@ -1821,6 +1827,7 @@ async function updatePDFManifest(reportNum, pdfPath, htmlPath, format, kind) {
   // shared file: two renders that read the same manifest each wrote back their
   // own row plus the old rows, so whichever wrote last erased the other's row.
   return withPipelineLock(manifestPath, () => {
+    if (!isPublishedPdf(pdfPath, stamp)) return false;
     const existing = existsSync(manifestPath)
       ? readFileSync(manifestPath, 'utf-8').split('\n')
       : [];
@@ -1838,7 +1845,7 @@ async function updatePDFManifest(reportNum, pdfPath, htmlPath, format, kind) {
       '# report\tpdf\thtml\tformat\tdate\tkind - written by generate-pdf.mjs, do not edit\n' +
         lines.join('\n') + '\n'
     );
-    return relPDF;
+    return true;
   });
 }
 
@@ -2657,7 +2664,8 @@ export async function renderHtmlToPdf(html, outputPath, opts = {}) {
   // Resolved here, before Chromium starts, so a mistyped CAREER_OPS_PDF_VERIFY
   // fails the render outright. The painter may also have started under another
   // environment, such as a terminal opened before Poppler was installed, so
-  // this process's mode and PATH travel with every request.
+  // this process's mode and PATH travel with every request. The painter uses
+  // that PATH only when nobody else can connect to its socket.
   opts = {
     ...opts,
     verifyPdf: resolveVerifyMode(opts.verifyPdf, { projectRoot: getCareerOpsRoot() }),
@@ -3058,8 +3066,9 @@ async function renderInPage(browser, html, outputPath, opts = {}) {
     reportVerification(published);
 
     try {
-      await updatePDFManifest(reportNum, outputPath, inputPath, format, artifactKind);
-      console.log(`🔗 Manifest: data/pdf-index.tsv updated${reportNum ? ` (report ${reportNum})` : ' (no --report given)'}`);
+      const indexed = await updatePDFManifest(reportNum, outputPath, inputPath, format, artifactKind, published.stamp);
+      if (indexed) console.log(`🔗 Manifest: data/pdf-index.tsv updated${reportNum ? ` (report ${reportNum})` : ' (no --report given)'}`);
+      else console.warn(`⚠️  Manifest not updated: ${outputPath} was replaced or removed before this render could index it.`);
     } catch (err) {
       // The PDF itself succeeded — never fail the run over manifest bookkeeping.
       console.error(`⚠️  Manifest update failed: ${err.message}`);

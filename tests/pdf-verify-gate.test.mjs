@@ -12,11 +12,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { writeVerifiedPdf } from '../lib/pdf-verify.mjs';
+import { withPipelineLock } from '../pipeline-lock.mjs';
 import { describeSpawn, exitedNonZero } from './helpers/describe-spawn.mjs';
 import { textlessPdf, validPdf } from './helpers/pdf-fixtures.mjs';
 import { toolRequired } from './required-tools.mjs';
@@ -163,6 +164,36 @@ test('a verified render replaces the PDF and only its own manifest row', async (
     assert.equal(rows.filter((r) => r.startsWith('007\toutput/cv.pdf\t')).length, 1);
     assert.doesNotMatch(rows.join('\n'), /2026-01-02\tcv$/m, 'the stale cv row is superseded');
     assert.deepEqual(leftovers(box), []);
+  } finally {
+    box.cleanup();
+  }
+});
+
+test('a render whose PDF was replaced before it could index leaves the newer row alone', async () => {
+  const box = sandbox();
+  try {
+    let running;
+    let newerManifest;
+    await withPipelineLock(box.manifest, async () => {
+      running = render(box, 'auto', 'pass');
+      const deadline = Date.now() + 20_000;
+      while (readFileSync(box.outPath).equals(PREVIOUS)) {
+        assert.ok(Date.now() < deadline, 'the render should have published its PDF');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      // The older render now waits for this lock. A newer one publishes the same
+      // bytes for another report and indexes them first.
+      const newer = join(box.dir, 'output', 'newer.tmp');
+      writeFileSync(newer, validPdf());
+      renameSync(newer, box.outPath);
+      newerManifest = SEEDED_MANIFEST.replace('007\toutput/cv.pdf\toutput/cv.html', '031\toutput/cv.pdf\toutput/newer.html');
+      writeFileSync(box.manifest, newerManifest);
+    });
+    const run = await running;
+    assert.equal(run.code, 0, run.out + run.err);
+    assert.equal(readFileSync(box.manifest, 'utf8'), newerManifest);
+    assert.match(run.err, /Manifest not updated: .*replaced or removed/);
+    assert.doesNotMatch(run.out, /pdf-index\.tsv updated/);
   } finally {
     box.cleanup();
   }
