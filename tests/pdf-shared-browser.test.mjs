@@ -494,6 +494,92 @@ test('a painter others could connect to never uses a PATH from the request', {
   }
 });
 
+test('a painter without Poppler that ignored the PATH of its client says so', {
+  skip: process.platform === 'win32' && 'named pipes, no socket directory',
+}, async (t) => {
+  muteLog(t);
+  const warn = t.mock.method(console, 'warn', () => {});
+  const serverMod = await import(new URL('../lib/pdf-server.mjs', import.meta.url));
+  const { renderHtmlToPdf } = await import(new URL('../generate-pdf.mjs', import.meta.url));
+  const { evaluatePopplerRuns } = await import(new URL('../lib/pdf-verify.mjs', import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), 'career-ops-pdf-ignored-path-'));
+  const socketPath = testSocket(dir);
+  const out = join(dir, 'cv.pdf');
+  const index = join(dir, 'pdf-index.tsv');
+  const missing = { missing: true, code: null, stdout: '', stderr: '' };
+  let verdict = () => evaluatePopplerRuns({ info: missing, fonts: missing, text: missing });
+  const server = await serverMod.startPdfServer({
+    socketPath,
+    launchBrowser: launchFixtureBrowser,
+    render: (browser, html, outputPath, opts) => renderHtmlToPdf(html, outputPath, {
+      ...opts, workspaceRoot: dir, styleTokens: {}, launchBrowser: async () => browser, pdfVerifier: async () => verdict(),
+    }),
+  });
+  const saved = Object.fromEntries(['CAREER_OPS_PDF_SHARED', 'CAREER_OPS_PDF_SOCKET', 'CAREER_OPS_PDF_INDEX'].map((key) => [key, process.env[key]]));
+  Object.assign(process.env, { CAREER_OPS_PDF_SHARED: '1', CAREER_OPS_PDF_SOCKET: socketPath, CAREER_OPS_PDF_INDEX: index });
+  const request = (verifyPdf) => serverMod.requestPdfRender(socketPath, {
+    html: '<p>Casey Example</p>', outputPath: out, opts: { kind: 'cv', verifyPdf, popplerPath: '/example/bin' },
+  });
+  try {
+    chmodSync(dir, 0o755);
+    // Unavailable is what makes the caller paint locally, with its own PATH.
+    await assert.rejects(request('require'), (err) => err.code === 'PDF_SERVER_UNAVAILABLE' && /ignores this PATH/.test(err.message));
+    assert.equal(existsSync(out), false, 'the painter published nothing');
+    assert.equal(existsSync(index), false);
+
+    warn.mock.resetCalls();
+    const result = await renderHtmlToPdf('<p>Casey Example</p>', out, { workspaceRoot: dir, kind: 'cv', verifyPdf: 'auto' });
+    assert.equal(result.verification, 'unverified');
+    assert.match(warn.mock.calls.at(-1).arguments[0], /PDF not verified: .*CAREER_OPS_PDF_SOCKET.*chmod 700/);
+
+    // A PDF that failed the check is a render error, whichever PATH was used.
+    verdict = () => ({ status: 'failed', errors: ['the file uses no fonts'], missing: [], details: {} });
+    await assert.rejects(request('require'), (err) => err.code === undefined && /uses no fonts/.test(err.message));
+
+    // A private directory: the PATH was used, so a local render would find no more.
+    verdict = () => evaluatePopplerRuns({ info: missing, fonts: missing, text: missing });
+    chmodSync(dir, 0o700);
+    await assert.rejects(request('require'), (err) => err.code === undefined && /Poppler is not available/.test(err.message));
+    assert.equal((await request('auto')).popplerPathIgnored, undefined);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    await server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the reply deadline leaves room for the check after the painting', async (t) => {
+  const serverMod = await import(new URL('../lib/pdf-server.mjs', import.meta.url));
+  const { TOOL_TIMEOUT_MS } = await import(new URL('../lib/pdf-verify.mjs', import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), 'career-ops-pdf-deadline-'));
+  const socketPath = testSocket(dir);
+  const sockets = [];
+  let received;
+  const requested = new Promise((resolve) => { received = resolve; });
+  const server = net.createServer((socket) => { sockets.push(socket); socket.on('error', () => {}); socket.once('data', received); });
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    let error;
+    const request = serverMod.requestPdfRender(socketPath, { html: '<p>x</p>', outputPath: join(dir, 'x.pdf'), opts: {} })
+      .catch((err) => { error = err; });
+    await requested;
+    t.mock.timers.tick(180_000 + TOOL_TIMEOUT_MS - 1);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(error, undefined, 'still waiting while the PDF may be being checked');
+    t.mock.timers.tick(1);
+    await request;
+    assert.match(error?.message ?? '', /timed out/);
+  } finally {
+    t.mock.timers.reset();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('the shared path repeats the page-budget warning the painter cannot print', async (t) => {
   muteLog(t);
   const serverMod = await import(new URL('../lib/pdf-server.mjs', import.meta.url));

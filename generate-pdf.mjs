@@ -2705,6 +2705,10 @@ export async function renderHtmlToPdf(html, outputPath, opts = {}) {
       if (fillWarning) console.warn(fillWarning);
       console.log(`📦 Size: ${(result.size / 1024).toFixed(1)} KB`);
       if (result.verification === 'verified') console.log('🔎 Verified with Poppler before indexing');
+      else if (result.popplerPathIgnored) {
+        console.warn('⚠️  PDF not verified: the shared PDF browser has no Poppler on its own PATH, and ignores this PATH because other accounts may be able to open the directory of its socket (CAREER_OPS_PDF_SOCKET). '
+          + `Make that directory private (chmod 700), or restart the shared PDF browser from a terminal where \`pdfinfo -v\` runs. Set ${VERIFY_MODE_ENV}=require to refuse unverified PDFs.`);
+      }
       else if (result.verification) reportVerification({ verification: result.verification, result: null });
       else if (opts.verifyPdf === 'require') {
         // A painter from before verification refuses the request without
